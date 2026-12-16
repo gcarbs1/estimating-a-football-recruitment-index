@@ -6,6 +6,8 @@ player was a selection decision, his state is updated recursively, older decisio
 age is the ratio of the minutes he played to the minutes expected for his age, as in a relative-age index, and goal difference for his age
 is his on-pitch goal difference per 90 above the one expected for his age. The state carries across clubs and leagues, needs no minimum
 of minutes and no window of games, and is read on the first day of every month to rank the active players of each league and position.
+The model combines the two metrics in standard deviations from the players of the same league, month and position, and its score
+is read as a percentile and as a multiple of the median player of that league and position.
 """
 from __future__ import annotations
 
@@ -17,7 +19,6 @@ import pandas as pd
 import pyarrow.parquet as pq
 from scipy import sparse
 from scipy.signal import lfilter
-from scipy.special import logit
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 
@@ -35,6 +36,8 @@ REFERENCE_PRIOR = 500.0  # decisions of the all-league curve blended into each l
 MEMORY = 0.94  # share of the state kept after each new decision: half-life of about eleven decisions
 PRIOR_MATCHES = 5.0  # full matches of prior in both metrics
 ACTIVE_DAYS = 365
+Z_CLIP = 4.0  # standard deviations: a few players with very few minutes would otherwise dominate a cell
+RATIO_FEATURES = {"minutes_for_age"}  # ratios are compared on the log scale
 FEATURES = ["minutes_for_age", "goal_difference_for_age"]
 FEATURE_NAMES = {"minutes_for_age": "Minutes for his age", "goal_difference_for_age": "Goal difference for his age"}
 FEATURE_COLUMNS = ["minutes_share", "minutes_for_age", "goal_difference_90", "goal_difference_for_age"]
@@ -246,6 +249,10 @@ def monthly_sections(states: pd.DataFrame, months: pd.DatetimeIndex, complete: p
     cell = s.groupby(CELL)
     for column in FEATURE_COLUMNS:
         s[f"{column}_pct"] = cell[column].rank(pct=True)
+    for feature in FEATURES:
+        value = scaled(s, feature)
+        grouped = value.groupby([s[c] for c in CELL])
+        s[f"{feature}_z"] = ((value - grouped.transform("mean")) / grouped.transform("std")).fillna(0).clip(-Z_CLIP, Z_CLIP)
     s["average_raw"] = s[[f"{f}_pct" for f in FEATURES]].mean(axis=1)
     s["average_pct"] = s.groupby(CELL)["average_raw"].rank(pct=True)
     s["cell_players"] = s.groupby(CELL)["player_id"].transform("size")
@@ -270,10 +277,31 @@ def percentile_within(frame: pd.DataFrame, values: pd.Series, reference: pd.Data
     return pd.Series(result, index=frame.index)
 
 
+def scaled(frame: pd.DataFrame, feature: str) -> pd.Series:
+    """A metric on the scale where it is standardized: the log for ratios such as minutes for his age."""
+
+    return np.log(frame[feature]) if feature in RATIO_FEATURES else frame[feature]
+
+
+def times_median(frame: pd.DataFrame, values: pd.Series, reference: pd.DataFrame | None = None,
+                 reference_values: pd.Series | None = None) -> pd.Series:
+    """The model score as a multiple of the median player of the same league, month and position: exp(score - median score).
+
+    The score is a log-odds, so the difference is a log odds ratio; with positives this rare the odds ratio is a ratio of
+    probabilities, and the unknown labelling constant of positive-unlabeled learning and the class weights cancel in it.
+    """
+
+    reference = frame if reference is None else reference
+    reference_values = values if reference_values is None else reference_values
+    median = reference_values.groupby([reference[c] for c in CELL]).median().rename("median")
+    joined = frame[CELL].join(median, on=CELL)["median"]
+    return np.exp(values - joined.to_numpy())
+
+
 def match_index(states: pd.DataFrame, sections: pd.DataFrame, coefficients: np.ndarray) -> pd.DataFrame:
-    """The index after every league match: the two metrics of the state after the match are placed among the players of the same
-    league and position on the first day of that month, and the model score among theirs. This is the value a scout would read before
-    the player's next match."""
+    """The index after every league match: the two metrics of the state after the match are standardized against the players of the
+    same league and position on the first day of that month, and the model score is placed among theirs, as a percentile and as a
+    multiple of the median player. This is the value a scout would read before the player's next match."""
 
     x = states.copy().reset_index(drop=True)
     x["month"] = x["date"].dt.to_period("M").dt.to_timestamp()
@@ -281,16 +309,22 @@ def match_index(states: pd.DataFrame, sections: pd.DataFrame, coefficients: np.n
     x["group"] = own.fillna(x["group"]).to_numpy()
     for feature in FEATURES:
         x[f"{feature}_pct"] = percentile_within(x, x[feature], sections, sections[feature])
-    x["score"] = model_matrix(x.fillna({f"{f}_pct": 0.5 for f in FEATURES})) @ coefficients
-    x.loc[x[[f"{f}_pct" for f in FEATURES]].isna().any(axis=1), "score"] = np.nan
-    x["index_pct"] = percentile_within(x, x["score"], sections, pd.Series(model_matrix(sections) @ coefficients))
+        value = scaled(sections, feature)
+        stats = value.groupby([sections[c] for c in CELL]).agg(["mean", "std"])
+        cell = x[CELL].join(stats, on=CELL)
+        x[f"{feature}_z"] = ((scaled(x, feature) - cell["mean"]) / cell["std"]).clip(-Z_CLIP, Z_CLIP)
+    x["score"] = model_matrix(x) @ coefficients
+    reference = pd.Series(model_matrix(sections) @ coefficients, index=sections.index)
+    x["index_pct"] = percentile_within(x, x["score"], sections, reference)
+    x["times_median"] = times_median(x, x["score"], sections, reference)
     return x
 
 
 def model_matrix(ranked: pd.DataFrame) -> np.ndarray:
-    """Logit of the two percentiles, clipped at 2% and 98%, so the top of a league weighs more than its middle."""
+    """The two metrics in standard deviations from the mean of the players of the same league, month and position (minutes for his
+    age on the log scale), capped at four, so the model sees how far above his peers a player is, not only how many are below."""
 
-    return logit(np.clip(ranked[[f"{f}_pct" for f in FEATURES]].to_numpy(), 0.02, 0.98))
+    return ranked[[f"{f}_z" for f in FEATURES]].to_numpy()
 
 
 # League strength -------------------------------------------------------------------------------------------------------
