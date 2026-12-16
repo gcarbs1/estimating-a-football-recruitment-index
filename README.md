@@ -61,4 +61,4 @@ Then run the notebooks in order.
 | `data/processed/jamestown_latest.csv` | index of every ranked player on 1 December 2026 |
 | `data/processed/match_index_signings.parquet` | index after every league decision of the signed players |
 | `data/processed/jamestown_timing.csv` | moment of every evaluable signing: index at the transfer and a year before, lead time, age and experience |
-| `viz/` | expected minutes by decimal age; network signings by status; Brighton and Union signings on the two metrics; all network signings on the two metrics; tests; capture curve; index match by match before four transfers |
+| `viz/` | expected minutes by decimal age; network signings by status; Brighton and Union signings on the two metrics; all network signings on the two metrics; under-23 network signings on the two metrics; tests; capture curve; index match by match before four transfers |
