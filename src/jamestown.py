@@ -24,11 +24,11 @@ from sklearn.metrics import roc_auc_score
 
 from collect import LEAGUE_OF_SOURCE, LEAGUES
 
-POSITION_GROUP = {1: "GK", 2: "CB", 3: "CB", 4: "FB", 5: "FB", 6: "CM", 7: "CM", 8: "AM", 9: "AM", 10: "AM", 11: "AM", 12: "AM",
-                  13: "ST", 14: "ST"}
-GROUPS = ["CB", "FB", "CM", "AM", "ST"]
-GROUP_NAMES = {"CB": "Centre-backs", "FB": "Full-backs", "CM": "Central midfielders", "AM": "Attacking midfielders and wingers",
-               "ST": "Strikers"}
+# Every outfield player belongs to one group, his main position on Transfermarkt. Goalkeepers are collected but used for nothing.
+MAIN_POSITION_GROUP = {"Defender": "DF", "Midfield": "MF", "Attack": "FW"}
+GROUPS = ["DF", "MF", "FW"]
+GROUP_NAMES = {"DF": "Defenders", "MF": "Midfielders", "FW": "Attackers"}
+GOALKEEPER_POSITION_ID = 1
 AGE_STEP = 0.1  # decimal ages: 17.0, 17.1, ..., 17.9, 18.0
 FIRST_AGE, LAST_AGE = 15.0, 42.0
 AGE_SPAN = 0.5  # years pooled on each side of a decimal age in the league reference curves
@@ -98,12 +98,26 @@ def league_sources(teams: pd.DataFrame) -> dict[str, str]:
     return {source: code for source, code in LEAGUE_OF_SOURCE.items() if code in collected}
 
 
-def load_league_matches(raw: Path, sources: dict[str, str], start: pd.Timestamp) -> pd.DataFrame:
-    """League matches of every collected player, with the full-match score of his club next to his on-pitch goals."""
+def goalkeeper_ids(raw: Path, players: pd.DataFrame) -> set[str]:
+    """Players whose main position is goalkeeper, or who played most of their career minutes in goal."""
+
+    m = pq.read_table(raw / "player_matches.parquet", columns=["player_id", "position_id", "minutes_played", "participation_state"]).to_pandas()
+    m = m[m["participation_state"].eq("played")]
+    main = (m.groupby(["player_id", "position_id"])["minutes_played"].sum().reset_index().sort_values("minutes_played")
+            .drop_duplicates("player_id", keep="last"))
+    in_goal = set(main.loc[main["position_id"].eq(GOALKEEPER_POSITION_ID), "player_id"].astype(str))
+    return in_goal | set(players.loc[players["position"].eq("Goalkeeper"), "player_id"].astype(str))
+
+
+def load_league_matches(raw: Path, sources: dict[str, str], start: pd.Timestamp, exclude: set[str] = frozenset()) -> pd.DataFrame:
+    """League matches of every collected outfield player, with the full-match score of his club next to his on-pitch goals.
+
+    The players in `exclude` (the goalkeepers) are dropped before anything is computed, so they contribute to nothing.
+    """
 
     table = pq.read_table(raw / "player_matches.parquet", columns=MATCH_COLUMNS, filters=[("source_competition_id", "in", list(sources))])
     m = table.to_pandas()
-    m = m[~m["is_national_game"].fillna(False).astype(bool)]
+    m = m[~m["is_national_game"].fillna(False).astype(bool) & ~m["player_id"].astype(str).isin(exclude)]
     m["date"] = pd.to_datetime(m["match_date_utc"], utc=True, errors="coerce").dt.tz_localize(None)
     m = m[m["date"].ge(start)].drop_duplicates(["player_id", "game_id"])
     m["league"] = m["source_competition_id"].map(sources)
@@ -121,8 +135,7 @@ def load_league_matches(raw: Path, sources: dict[str, str], start: pd.Timestamp)
     m[["team_gf", "team_ga"]] = m[["team_gf", "team_ga"]].fillna(0)
     m["on_gd"] = m["gf"] - m["ga"]
     m["team_gd"] = m["team_gf"] - m["team_ga"]
-    m["group"] = m["position_id"].map(POSITION_GROUP).where(m["played"])
-    keep = ["player_id", "game_id", "date", "league", "club_id", "played", "decision", "minutes", "duration", "on_gd", "team_gd", "group"]
+    keep = ["player_id", "game_id", "date", "league", "club_id", "played", "decision", "minutes", "duration", "on_gd", "team_gd"]
     return m[keep].reset_index(drop=True)
 
 
@@ -130,10 +143,11 @@ def decision_rows(matches: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
     """League matches where the player was a selection decision, with his age in years on the day of the match and its decimal bin.
 
     Injured, absent and loaned-out matches are left out, so an injury neither lowers nor ages a player's state. Players without a known
-    birth date have no age and no state.
+    birth date have no age and no state. Each player carries his group, from his main position on Transfermarkt.
     """
 
     m = matches[matches["decision"]].copy()
+    m["group"] = m["player_id"].map(players.set_index("player_id")["position"].map(MAIN_POSITION_GROUP))
     birth = pd.to_datetime(m["player_id"].map(players.set_index("player_id")["birth_date"]), errors="coerce")
     m["age"] = (m["date"] - birth).dt.days / 365.25
     m = m[m["age"].between(FIRST_AGE, LAST_AGE)].copy()
@@ -226,23 +240,20 @@ def monthly_sections(states: pd.DataFrame, months: pd.DatetimeIndex, complete: p
     of that decision, ranked against the players of the same league, month and position.
 
     Active: his last league decision is less than `active_days` days old, in a league complete at the last June or December snapshot, and
-    he played league minutes in that period, which give his position group (most minutes). Goalkeepers are not ranked.
+    he played league minutes in that period. His group (defender, midfielder or attacker) is his main position on Transfermarkt.
     """
 
     frames = []
-    columns = ["player_id", "league", "club_id", "date", "age", *FEATURE_COLUMNS]
+    columns = ["player_id", "league", "club_id", "group", "date", "age", *FEATURE_COLUMNS]
     for month in months:
         w = states[states["date"].lt(month) & states["date"].ge(month - pd.Timedelta(days=active_days))]
         last = w.drop_duplicates("player_id", keep="last")[columns].rename(columns={"date": "last_match"})
         played = w[w["played"]]
-        group = (played.groupby(["player_id", "group"])["minutes"].sum().reset_index().sort_values("minutes")
-                 .drop_duplicates("player_id", keep="last").set_index("player_id")["group"])
-        last["group"] = last["player_id"].map(group)
         last["minutes_last_year"] = last["player_id"].map(played.groupby("player_id")["minutes"].sum())
         last["decisions_last_year"] = last["player_id"].map(w.groupby("player_id").size())
         last["age"] = last["age"] + (month - last["last_match"]).dt.days / 365.25
         last["month"] = month
-        frames.append(last[last["group"].isin(GROUPS)])
+        frames.append(last[last["group"].isin(GROUPS) & last["minutes_last_year"].gt(0)])
     s = pd.concat(frames, ignore_index=True)
     s["snapshot"] = snapshot_of(s["month"]).to_numpy()
     s = s.merge(complete[["league", "snapshot"]], on=["league", "snapshot"])
@@ -389,10 +400,13 @@ def network_frame() -> pd.DataFrame:
     return frame
 
 
-def signings(transfers: pd.DataFrame, players: pd.DataFrame, network: pd.DataFrame, end: pd.Timestamp) -> pd.DataFrame:
-    """Permanent transfers and loans into any club from 2019 on, labelled as network signings when the club was in the network."""
+def signings(transfers: pd.DataFrame, players: pd.DataFrame, network: pd.DataFrame, end: pd.Timestamp,
+             exclude: set[str] = frozenset()) -> pd.DataFrame:
+    """Permanent transfers and loans into any club from 2019 on, labelled as network signings when the club was in the network.
+    Transfers of the players in `exclude` (the goalkeepers) are dropped."""
 
-    t = transfers[transfers["transfer_type"].isin(SIGNING_TYPES) & ~transfers["is_pending"].astype(bool)].copy()
+    t = transfers[transfers["transfer_type"].isin(SIGNING_TYPES) & ~transfers["is_pending"].astype(bool)
+                  & ~transfers["player_id"].astype(str).isin(exclude)].copy()
     t["date"] = pd.to_datetime(t["transfer_date"].astype(str).str[:10], errors="coerce")
     t = t[t["date"].ge(ANALYSIS_START) & t["date"].le(end) & t["to_club_id"].notna()]
     entry = network.set_index("club_id")["entry"]
