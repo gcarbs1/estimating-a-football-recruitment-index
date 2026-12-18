@@ -7,7 +7,7 @@ from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
 from matplotlib.font_manager import FontProperties
 
-_FONTS = Path(__file__).resolve().parents[1] / "web" / "fonts"
+_FONTS = Path(__file__).resolve().parents[1] / "html" / "fonts"
 _CACHE = TemporaryDirectory(prefix="recruitment-fonts-")
 _STYLES = {
     "title": ("Fraunces", dict(wght=760, opsz=68, SOFT=8, WONK=1)),

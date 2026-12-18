@@ -1,6 +1,6 @@
 """Resumable collection of the study's data. Run from the project root:
 
-    .venv/bin/python src/run_collection.py
+    .venv/bin/python notebooks/run_collection.py
 
 1. Every league of the catalog: teams, rosters and the career match log of every roster player. Leagues and players already in the
    cache cost nothing, so in practice only the added leagues are requested, one at a time in the catalog order.
@@ -9,7 +9,7 @@
    a player who never arrived there does not need one.
 4. The names and tiers of the competitions seen in the tables.
 
-Each step resumes where it stopped; `python src/run_collection.py` can be run again at any time.
+Each step resumes where it stopped; `python notebooks/run_collection.py` can be run again at any time.
 """
 from __future__ import annotations
 
