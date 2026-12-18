@@ -21,6 +21,3 @@ data/processed/*
 # Logs and temporary files
 *.log
 *.tmp
-
-# Local helpers
-local/
