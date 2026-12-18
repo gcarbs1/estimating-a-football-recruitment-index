@@ -1,4 +1,4 @@
-"""Open Jamestown index: a match-by-match index of players, the signings of the Jamestown network and positive-unlabeled learning.
+"""Estimate a football recruitment index from league matches and signings by clubs working with Jamestown Analytics.
 
 Ages are decimal (17.0, 17.1, ..., 18.0). Every league and decimal age has a reference built from all seasons: the share of minutes that
 players of that age get when they are a selection decision, and their on-pitch goal difference per 90. After every league match where a
